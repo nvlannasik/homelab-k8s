@@ -1,0 +1,124 @@
+---
+# Restore an etcd snapshot onto EVERY member of the running etcd cluster (disaster-recovery drill).
+# This replaces the current cluster state with the snapshot. The current data dir on each member is
+# kept as /var/lib/etcd.pre-restore-<epoch>.
+#
+# Run from kubespray/ (so Kubespray's ansible.cfg applies):
+#   ansible-playbook -i ../inventory/homelab/inventory.ini ../playbooks/restore-etcd.yml -b \
+#     -e etcd_snapshot_file=/absolute/path/on/laptop/etcd-snapshot.db
+#
+# Order: stop every kube-apiserver -> stop etcd -> restore the same snapshot on each member with the
+# full --initial-cluster -> start etcd everywhere -> start the kube-apiservers again.
+- name: Restore etcd from a snapshot
+  hosts: etcd
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    etcd_data_dir: /var/lib/etcd
+    restore_snapshot_on_host: /tmp/etcd-restore.db
+    # Moves the revision far past anything clients cached, and marks it compacted, so watches from
+    # controllers and kubelets re-list instead of acting on stale resourceVersions.
+    restore_bump_revision: 1000000000
+    restore_initial_cluster: >-
+      {% for h in groups['etcd'] %}{{ hostvars[h].etcd_member_name }}=https://{{ hostvars[h].ip }}:2380{{ '' if loop.last else ',' }}{% endfor %}
+    restore_backup_suffix: "{{ lookup('pipe', 'date +%s') }}"
+  tasks:
+    - name: Require the snapshot path
+      ansible.builtin.assert:
+        that: etcd_snapshot_file is defined and etcd_snapshot_file is file
+        fail_msg: "Pass -e etcd_snapshot_file=/absolute/path/to/etcd-snapshot.db (a file on the Ansible host)"
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Confirm
+      ansible.builtin.pause:
+        prompt: >-
+          This REPLACES the state of the whole cluster with {{ etcd_snapshot_file }}
+          on {{ groups['etcd'] | join(', ') }}. Type 'yes' to continue
+      register: restore_confirm
+      run_once: true
+      when: not (restore_confirmation | default(false) | bool)
+
+    - name: Abort unless confirmed
+      ansible.builtin.fail:
+        msg: Restore cancelled
+      run_once: true
+      when:
+        - not (restore_confirmation | default(false) | bool)
+        - restore_confirm.user_input | default('') != 'yes'
+
+    - name: Copy the snapshot to each member
+      ansible.builtin.copy:
+        src: "{{ etcd_snapshot_file }}"
+        dest: "{{ restore_snapshot_on_host }}"
+        mode: "0600"
+
+    - name: Stop kube-apiserver (move its static pod manifest out)
+      ansible.builtin.command: mv /etc/kubernetes/manifests/kube-apiserver.yaml /etc/kubernetes/kube-apiserver.yaml.restore
+      args:
+        creates: /etc/kubernetes/kube-apiserver.yaml.restore
+      when: inventory_hostname in groups['kube_control_plane']
+
+    - name: Wait until kube-apiserver is gone
+      ansible.builtin.shell: crictl ps --name kube-apiserver -q
+      register: apiserver_ps
+      until: apiserver_ps.stdout | length == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+      when: inventory_hostname in groups['kube_control_plane']
+
+    - name: Stop etcd
+      ansible.builtin.systemd_service:
+        name: etcd
+        state: stopped
+
+    - name: Keep the current data dir aside
+      ansible.builtin.command: mv {{ etcd_data_dir }} {{ etcd_data_dir }}.pre-restore-{{ restore_backup_suffix }}
+      args:
+        removes: "{{ etcd_data_dir }}"
+
+    - name: Restore the snapshot into a fresh data dir
+      ansible.builtin.command: >-
+        /usr/local/bin/etcdutl snapshot restore {{ restore_snapshot_on_host }}
+        --name {{ etcd_member_name }}
+        --initial-cluster {{ restore_initial_cluster }}
+        --initial-cluster-token k8s_etcd
+        --initial-advertise-peer-urls https://{{ ip }}:2380
+        --bump-revision {{ restore_bump_revision }} --mark-compacted
+        --data-dir {{ etcd_data_dir }}
+      changed_when: true
+
+    - name: Data dir ownership and mode as Kubespray leaves it
+      ansible.builtin.file:
+        path: "{{ etcd_data_dir }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Start etcd on all members (in parallel, so they can form quorum)
+      ansible.builtin.systemd_service:
+        name: etcd
+        state: started
+
+    - name: Wait for a healthy etcd cluster
+      ansible.builtin.command: /usr/local/bin/etcdctl.sh endpoint health --cluster
+      register: etcd_health
+      until: etcd_health.rc == 0
+      retries: 20
+      delay: 5
+      changed_when: false
+      run_once: true
+
+    - name: Start kube-apiserver again
+      ansible.builtin.command: mv /etc/kubernetes/kube-apiserver.yaml.restore /etc/kubernetes/manifests/kube-apiserver.yaml
+      args:
+        removes: /etc/kubernetes/kube-apiserver.yaml.restore
+      when: inventory_hostname in groups['kube_control_plane']
+
+    - name: Remove the snapshot copy
+      ansible.builtin.file:
+        path: "{{ restore_snapshot_on_host }}"
+        state: absent
