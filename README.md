@@ -83,6 +83,7 @@ Two layers on purpose:
     ├── inventory.ini                     # hosts, groups, per-host kube_vip_interface
     ├── prep-raspi.yml                    # Raspberry Pi preparation playbook (run once before init)
     ├── devops-vm-agent.yml               # devops-vm-agent on every node (section 4.11)
+    ├── containerd-godebug.yml            # containerd without post-quantum TLS (section 6.8)
     ├── templates/devops-vm-agent.conf.j2 # its /etc/devops-vm-agent.conf
     ├── group_vars/
     │   ├── all/z-homelab.yml             # node-local haproxy LB, download settings, unattended-upgrades
@@ -729,121 +730,20 @@ to SSD/USB boot is the first improvement if etcd latency becomes a problem.
 - If the VIP is unreachable while kube-vip runs, check that the VirtualBox VMs use a **bridged**
   adapter. Gratuitous ARP for extra IPs can fail when bridging over Wi-Fi.
 
----
+### 6.8 `TLS handshake timeout` pulling from quay.io / registry.k8s.io
 
-## 7. Backup and restore (AWS S3)
+`nerdctl pull` (Kubespray's downloads) and containerd (the kubelet's pulls) failed on `master3-vm`
+with `TLS handshake timeout` against `cdn01.quay.io`, every attempt, while `curl` from the same node
+and the same pull on the other nodes worked. Go's TLS (1.24+) offers a post-quantum key share
+(X25519MLKEM768) that makes the ClientHello larger than one packet, and something on the path to
+some Akamai edges drops it; `sudo env GODEBUG=tlsmlkem=0 nerdctl -n k8s.io pull ...` succeeded at
+once. The same symptom hit every node pulling kube-state-metrics from `cdn.registry.k8s.io` on
+2026-11-14 for ~15 minutes. Fixed in two places:
 
-Two layers, both stored off-site in one private S3 bucket. The manifests are kept outside this
-repository, in `~/riset/kubespray/homelab-apps/backup/` (`$APPS/backup`); the `*-secret.yaml` files
-there are gitignored.
+- `proxy_env` in `group_vars/all/z-homelab.yml` adds `GODEBUG=tlsmlkem=0,tlskyber=0`; Kubespray
+  passes it to its image downloads.
+- `containerd-godebug.yml` puts the same in a containerd drop-in, one node at a time:
 
-| Layer | What | How | Restores |
-|---|---|---|---|
-| etcd + PKI | etcd snapshot, `/etc/kubernetes/ssl`, `/etc/ssl/etcd/ssl` from master2-vm | CronJob `backup/etcd-backup`, daily 02:00 WIB, `age`-encrypted, `s3://<bucket>/etcd/` (14-day lifecycle rule) | The **same** cluster: same CAs, every object, existing kubeconfigs keep working |
-| Velero | All Kubernetes resources + PV contents (kopia file-system backup) | Schedule `velero-daily`, 02:30 WIB, TTL 14 days, `s3://<bucket>/velero/` | Applications and their data onto **any** cluster, e.g. a freshly rebuilt one |
-
-What `reset.yml` wipes, and therefore what only these backups bring back: `/etc/kubernetes`
-(including all CAs), `/var/lib/etcd`, `/etc/ssl/etcd`, containerd storage. It does **not** touch
-`/opt/local-path-provisioner/`, the OS or the `prep-raspi` changes.
-
-> Both backups contain every Secret, and the etcd archive contains the CA private keys. The etcd
-> archive is encrypted client-side with `age` (the private key never enters the cluster); Velero
-> encrypts volume data with the kopia repository password, but stores resource manifests as plain
-> JSON, protected only by the bucket being private. Never put the age private key, the AWS key or
-> the repository password in git.
-
-### 7.1 One-time setup
-
-```bash
-APPS=~/riset/kubespray/homelab-apps
-brew install age velero
-
-# 1. age key pair: private key stays on the laptop (+ a copy in a password manager)
-mkdir -p ~/.config/age && age-keygen -o ~/.config/age/homelab-backup.key   # prints the public key "age1..."
-
-# 2. S3 bucket (private, SSE-S3, lifecycle) + IAM user limited to it; prints the access key once
-$APPS/backup/aws-setup.sh            # BUCKET=... REGION=... to override the defaults
-
-# 3. fill in etcd-backup-secret.yaml (AWS key, age public key) and
-#    velero-secret.yaml (AWS key, kopia password from `openssl rand -base64 32`)
-
-# 4. etcd + PKI backup
-kubectl apply -f $APPS/backup/etcd-backup.yaml -f $APPS/backup/etcd-backup-secret.yaml
-kubectl -n backup create job --from=cronjob/etcd-backup etcd-backup-manual
-kubectl -n backup logs -f job/etcd-backup-manual        # ends with "uploaded s3://.../etcd/<ts>.tar.age"
-
-# 5. Velero
-kubectl apply -f $APPS/backup/velero-secret.yaml
-helm upgrade --install velero velero --repo https://vmware-tanzu.github.io/helm-charts \
-  --version 12.2.5 -n velero -f $APPS/backup/velero-values.yaml
-velero backup-location get                              # default  Available
-velero backup create manual-1 --wait
-velero backup describe manual-1 --details               # Phase: Completed, pod volumes listed
-```
-
-Defaults used in the files: bucket `homelab-k8s-backup-annasik`, region `ap-southeast-1`. If you
-change them, change them in `aws-setup.sh`, `etcd-backup-secret.yaml` and `velero-values.yaml`.
-
-The etcd job runs on master2-vm only (it holds all etcd certificates and the CA keys). If that node
-is down, that night's etcd backup is skipped; Velero still runs.
-
-### 7.2 Drill: destroy and restore the same cluster (etcd + PKI)
-
-1. Take a fresh backup and fetch it:
-
-   ```bash
-   kubectl -n backup create job --from=cronjob/etcd-backup etcd-backup-predrill
-   aws s3 ls s3://homelab-k8s-backup-annasik/etcd/                     # pick the newest <ts>.tar.age
-   mkdir -p ~/homelab-restore && cd ~/homelab-restore
-   aws s3 cp s3://homelab-k8s-backup-annasik/etcd/<ts>.tar.age .
-   age -d -i ~/.config/age/homelab-backup.key <ts>.tar.age | tar -x     # -> <ts>/etcd-snapshot.db, <ts>/pki.tgz
-   ```
-
-2. Destroy (from `kubespray/`): `ansible-playbook -i $INV reset.yml -b` and answer `yes`.
-
-3. Put the old PKI back on master2-vm, so Kubespray and kubeadm reuse the old CAs instead of
-   generating new ones:
-
-   ```bash
-   ansible -i $INV master2-vm -b -m unarchive -a "src=$HOME/homelab-restore/<ts>/pki.tgz dest=/"
-   ```
-
-4. Rebuild: `ansible-playbook -i $INV cluster.yml -b`. The cluster comes up with the old CAs but
-   empty state.
-
-5. Restore the snapshot onto all three etcd members (stops the API servers, restores, restarts):
-
-   ```bash
-   ansible-playbook -i $INV ../playbooks/restore-etcd.yml -b \
-     -e etcd_snapshot_file=$HOME/homelab-restore/<ts>/etcd-snapshot.db
-   ```
-
-6. Verify with the **old** `~/.kube/homelab.conf` (it only works if the CA was preserved):
-   `kubectl get nodes`, `kubectl get pods -A`, Teleport login. Teleport's sqlite PV comes back as
-   well, because `reset.yml` leaves `/opt/local-path-provisioner/` on worker2-raspi untouched.
-
-Write down the time from step 2 to step 6: that is the cluster's RTO.
-
-Not exercised yet: steps 3 and 5 are written from Kubespray's and etcd's documented behaviour and
-must be proven by the first drill. If the rebuilt cluster shows new CAs after step 4 (the old
-kubeconfig fails with x509 errors), stop and fix step 3 before restoring etcd.
-
-### 7.3 Drill: rebuild and restore applications (Velero)
-
-For when the old cluster is gone for good (new CAs are fine):
-
-```bash
-ansible-playbook -i $INV reset.yml -b
-ansible-playbook -i $INV cluster.yml -b
-# new admin.conf -> refresh ~/.kube/homelab.conf as in 4.1
-kubectl apply -f $APPS/backup/velero-secret.yaml                     # SAME repository password as before
-helm upgrade --install velero velero --repo https://vmware-tanzu.github.io/helm-charts \
-  --version 12.2.5 -n velero -f $APPS/backup/velero-values.yaml
-velero backup get                                                    # backups are synced from S3
-velero restore create --from-backup <backup-name> \
-  --exclude-namespaces kube-system,kube-public,kube-node-lease,metallb-system,local-path-storage,velero
-velero restore describe <restore-name> --details
-```
-
-The excluded namespaces belong to Kubespray and are recreated by `cluster.yml`. Pod volumes are
-restored by the node-agent before the restored pods start.
+  ```bash
+  ansible-playbook -i $INV ../inventory/homelab/containerd-godebug.yml -b
+  ```
