@@ -8,9 +8,11 @@ devops_vm_agent_state: present
 
 # Pinned to one commit of devops-ai-agent; the checksums make a changed file fail the download.
 # To upgrade: set the new commit and both sha256 values (git show <commit>:vm-agent/<file> | sha256sum).
-devops_vm_agent_commit: 21707fb04baaf0eaa7a4ce5317d11db882c567f9
+# Version 5 (2026-11-24): also reads one unit's journal on request (the agent's node_journal tool)
+# for a unit in journal_units — unset, kubelet/containerd/etcd plus `units` — redacted on the node.
+devops_vm_agent_commit: 53facd3cc32a9274a2fa0ac4465958f3dbb15196
 devops_vm_agent_sha256:
-  devops-vm-agent.py: a29d026d9bb59d28fc456ebc7ba6c3e160fe768beb1a02f8f486fc901fcbedf8
+  devops-vm-agent.py: c68cc4e7c33464fc52c4a32bdc1d584ffcba37390b57c9ee30d029d9b318ff69
   devops-vm-agent.service: 2afc04911b9d462090c40b8633ac8ddea1c79fcc6141a7a62c5be3d94883322b
 
 # The name IS the node's identity at the agent and must equal its Kubernetes node name.
