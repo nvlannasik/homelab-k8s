@@ -36,8 +36,10 @@ INV=../inventory/homelab/inventory.ini
 | `master3-vm`    | 10.10.10.4   | control plane + etcd3 | x86_64  |                                         |
 | `worker1-raspi` | 10.10.10.11  | worker                | aarch64 |                                         |
 | `worker2-raspi` | 10.10.10.12  | worker                | aarch64 |                                         |
-| `worker3-vm`    | 10.10.10.13  | worker                | x86_64  |                                         |
 | VIP             | 10.10.10.10  | API server VIP        | —       | kube-vip, ARP mode, held by one CP      |
+
+`worker3-vm` (10.10.10.13, x86_64 worker) was removed on 2026-11-26: the VM is deleted and its line in
+`inventory/homelab/inventory.ini` is commented out. §4.3 below still uses it as the example.
 
 | Component        | Version / choice                          |
 |------------------|-------------------------------------------|
