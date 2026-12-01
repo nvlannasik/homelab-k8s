@@ -9,3 +9,7 @@ poll_seconds = {{ devops_vm_agent_poll_seconds }}
 cluster = {{ devops_vm_agent_cluster }}
 node = {{ devops_vm_agent_node | default(devops_vm_agent_name) }}
 {% endif %}
+{% if devops_vm_agent_journal_units | default([]) %}
+{# Unset, the agent reads kubelet/containerd/etcd; on k3s it is the one k3s unit (k3s.ini). #}
+journal_units = {{ devops_vm_agent_journal_units | join(' ') }}
+{% endif %}

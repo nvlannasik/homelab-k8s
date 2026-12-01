@@ -1,0 +1,127 @@
+---
+# k3s on the Raspberry Pis: one server (master1-raspi, SQLite, tainted) and two agents.
+# The migration from the Kubespray cluster is docs/k3s-migration.md. This playbook expects each node
+# to have been reset first (remove-node.yml) and refuses a node that still has a kubelet config.
+#
+# Run from kubespray/:
+#   ansible-playbook -i ../inventory/homelab/k3s.ini ../inventory/homelab/k3s.yml -b
+# The admin kubeconfig lands in ../inventory/homelab/artifacts/k3s.yaml, pointed at the server's LAN IP.
+#
+# One play, so the default linear strategy orders it: every task finishes on every node before the
+# next starts — the server is up and its token read before any agent is configured.
+# Re-running is safe: the install is skipped where /usr/local/bin/k3s exists, and a changed config
+# restarts the unit. To change k3s_version, run the k3s-*-uninstall.sh it installed, then this.
+
+- name: k3s on the Pis
+  hosts: k8s_cluster
+  gather_facts: false
+  vars:
+    k3s_version: v1.34.13+k3s1
+    k3s_server_ip: 10.10.10.2
+    k3s_server: "{{ groups['k3s_server'][0] }}"
+    k3s_is_server: "{{ 'k3s_server' in group_names }}"
+    k3s_unit: "{{ 'k3s' if 'k3s_server' in group_names else 'k3s-agent' }}"
+    k3s_token: "{{ hostvars[groups['k3s_server'][0]].k3s_token_file.content | b64decode | trim }}"
+  tasks:
+    - name: Look for a kubeadm kubelet config
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: k3s_kubeadm_left
+    - name: Refuse a node that is still a kubeadm node
+      ansible.builtin.assert:
+        that: not k3s_kubeadm_left.stat.exists
+        fail_msg: "{{ inventory_hostname }} still has /etc/kubernetes/kubelet.conf; reset it first (docs/k3s-migration.md, step 3)"
+
+    - name: Config directory
+      ansible.builtin.file:
+        path: /etc/rancher/k3s
+        state: directory
+        mode: "0755"
+
+    # Go's post-quantum TLS ClientHello is dropped on some paths to Akamai edges, so image pulls from
+    # registry.k8s.io time out while curl works (README 6.8). k3s runs containerd as its child, so the
+    # variable on k3s' unit reaches the pulls. The installer reloads systemd before its first start.
+    - name: GODEBUG for the k3s unit
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ k3s_unit }}.service.d/godebug.conf"
+        content: |
+          [Service]
+          Environment=GODEBUG=tlsmlkem=0
+        mode: "0644"
+      notify: restart k3s
+
+    - name: Server config
+      ansible.builtin.template:
+        src: templates/k3s-config.yaml.j2
+        dest: /etc/rancher/k3s/config.yaml
+        mode: "0600"
+      when: k3s_is_server | bool
+      notify: restart k3s
+
+    - name: Install k3s (server)
+      ansible.builtin.shell: curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION={{ k3s_version }} INSTALL_K3S_EXEC=server sh -
+      args:
+        creates: /usr/local/bin/k3s
+      when: k3s_is_server | bool
+
+    - name: Apply a changed config before waiting
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for the server node
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s
+      changed_when: false
+      when: k3s_is_server | bool
+
+    - name: Read the join token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: k3s_token_file
+      no_log: true
+      when: k3s_is_server | bool
+
+    - name: Fetch the admin kubeconfig
+      ansible.builtin.fetch:
+        src: /etc/rancher/k3s/k3s.yaml
+        dest: "{{ playbook_dir }}/artifacts/k3s.yaml"
+        flat: true
+      when: k3s_is_server | bool
+
+    - name: Point the kubeconfig at the server's LAN IP
+      ansible.builtin.replace:
+        path: "{{ playbook_dir }}/artifacts/k3s.yaml"
+        regexp: 'https://127\.0\.0\.1:6443'
+        replace: "https://{{ k3s_server_ip }}:6443"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Agent config
+      ansible.builtin.template:
+        src: templates/k3s-config.yaml.j2
+        dest: /etc/rancher/k3s/config.yaml
+        mode: "0600"
+      no_log: true   # it holds the join token
+      when: not (k3s_is_server | bool)
+      notify: restart k3s
+
+    - name: Install k3s (agent)
+      ansible.builtin.shell: curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION={{ k3s_version }} INSTALL_K3S_EXEC=agent sh -
+      args:
+        creates: /usr/local/bin/k3s
+      when: not (k3s_is_server | bool)
+
+    - name: Apply a changed config before waiting
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for every node
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s
+      delegate_to: "{{ k3s_server }}"
+      changed_when: false
+
+  handlers:
+    - name: restart k3s
+      ansible.builtin.systemd:
+        name: "{{ k3s_unit }}"
+        state: restarted
+        daemon_reload: true
