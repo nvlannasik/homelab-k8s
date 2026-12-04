@@ -25,7 +25,9 @@ SECRETS=(
   monitoring/alertmanager-secrets
   monitoring/monitoring-grafana         # chart-made admin password, adopted by Helm on restore
   oauth2-proxy/oauth2-proxy-secrets
-  redis/redis-secret
+  postgresql/pg-devops-agent            # CloudNativePG role passwords (2026-12-05): same values as
+  postgresql/pg-sample-app              #   devops-agent-secret / orders-api-secret DB_PASSWORD
+  valkey/valkey-users                   # Valkey's default user (2026-12-05: replaced redis/redis-secret)
   sample-apps/checkout-gateway-secret
   sample-apps/loadgen-secret
   sample-apps/orders-api-secret

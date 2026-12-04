@@ -26,12 +26,12 @@ Nothing in Git describes these today, so they are restored by hand or added to G
 | ingress-nginx 4.15.1, release `nginx-ingress` | manual `helm install` | GitOps `apps/dev/infra` |
 | cert-manager v1.20.2 + `selfsigned-issuer`, `workload-ca`, `workload-ca-issuer` | manual | GitOps `apps/dev/infra` |
 | cloudflared (2 replicas, token Secret) | manual Deployment | GitOps `apps/dev/systems/cloudflared` |
-| Redis (Bitnami 20.13.4, `redis-secret`) | manual Helm | GitOps `apps/dev/systems/redis` |
+| Redis (Bitnami 20.13.4, `redis-secret`) | manual Helm | **Valkey** (2026-12-05), GitOps `apps/dev/systems/valkey`, Secret `valkey/valkey-users` |
 | Teleport 18.11.9 | manual Helm | GitOps `apps/dev/systems/teleport` (fresh) |
 | CoreDNS, metrics-server | Kubespray | built into k3s |
 | local-path | Kubespray | **disabled in k3s** (`disable: local-path`, 2026-12-04); a provisioner must come from elsewhere before Postgres, Grafana and Headlamp PVCs bind |
 | 17 Secrets (tokens, keys, the Roles Anywhere CA) | `kubectl create` | `scripts/export-secrets.sh`, restored by hand |
-| Postgres data (`devops_agent`, `sample_app`) | local-path PV on worker2 | `pg_dump` / `pg_restore` |
+| Postgres (Bitnami chart) and its data (`devops_agent`, `sample_app`) | local-path PV on worker2 | **CloudNativePG** (2026-12-05), Cluster `postgresql/postgresql`, roles `devops_agent` / `sample_app` (Secrets `pg-devops-agent`, `pg-sample-app`); data by `pg_dump` / `pg_restore` |
 
 Grafana's dashboards come from Git; its PV only held preferences. Prometheus and Loki are emptyDir
 by choice. Redis is a 24 h conversation cache and starts empty.
@@ -72,16 +72,22 @@ Copy it to worker2-raspi as `~/.kube/config` (`scp ... worker2-raspi:.kube/confi
 the agent side can verify. Check: three nodes Ready; `kubectl get sc` is empty (k3s' local-path is disabled).
 
 ### 5. Secrets, then Flux
-1. Namespaces: `for n in cert-manager cloudflared devops-tools headlamp monitoring oauth2-proxy redis sample-apps; do kubectl create namespace $n; done`
+1. Namespaces: `for n in cert-manager cloudflared devops-tools headlamp monitoring oauth2-proxy postgresql valkey sample-apps; do kubectl create namespace $n; done`
 2. `kubectl apply -f secrets-YYYYMMDD.json`
-3. Merge the `k3s` branch into `main`, then bootstrap Flux on the new cluster with the same path:
-   `flux bootstrap github --owner=nvlannasik --repository=gitops-devops-ai-manifest --branch=main --path=clusters/dev --personal`
+3. Merge the `k3s` branch into `main`, then bootstrap Flux on the new cluster. This repository's
+   Flux path is `clusters/dev/flux-system` (what `gotk-sync.yaml` says), NOT `clusters/dev`, so the
+   two files beside it are applied by hand once — Flux does not read them:
+   `flux bootstrap github --owner=nvlannasik --repository=gitops-devops-ai-manifest --branch=main --path=clusters/dev/flux-system --personal`
+   `kubectl apply -f clusters/dev/infra.yaml -f clusters/dev/apps.yaml` (in gitops-devops-ai-manifest)
 4. Watch: `flux get kustomizations -A` until `infra-controllers`, `infra-configs` and both `apps`
    are Ready. `kubectl -n nginx-ingress get svc` must show 10.10.10.200.
 
 ### 6. Restore Postgres
-When `postgresql-0` is Ready: create the two databases, then `pg_restore --no-owner -d <db>` each
-dump (the agent side runs this through `kubectl exec -i`). Restart the agent so it re-reads its
+When `kubectl -n postgresql get cluster postgresql` says healthy: CloudNativePG has already created
+both databases and roles (`devops_agent` by initdb, `sample_app` by a managed role and a Database).
+Restore each dump into its own database as its own role, through the instance's local socket:
+`kubectl -n postgresql exec -i postgresql-1 -c postgres -- pg_restore -U postgres --no-owner --role=<role> -d <db> < <db>-*.dump`
+(role = database name). Restart the agent so it re-reads its
 memory: `kubectl -n devops-tools rollout restart deploy/devops-ai-agent`.
 
 ### 7. Verify (the window ends here)
