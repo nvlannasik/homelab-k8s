@@ -105,6 +105,20 @@
       become: false
       run_once: true
 
+    # Longhorn (the StorageClass; k3s' local-path is disabled) attaches volumes over iSCSI.
+    - name: open-iscsi for Longhorn
+      ansible.builtin.apt:
+        name: open-iscsi
+        state: present
+      when: not (k3s_is_server | bool)
+
+    - name: iscsid running
+      ansible.builtin.systemd:
+        name: iscsid
+        state: started
+        enabled: true
+      when: not (k3s_is_server | bool)
+
     - name: Agent config
       ansible.builtin.template:
         src: templates/k3s-config.yaml.j2
