@@ -119,6 +119,26 @@
         enabled: true
       when: not (k3s_is_server | bool)
 
+    # Longhorn's defaultDataPath (GitOps, dev overlay). A plain directory on the root disk, except where
+    # longhorn_data_label names a card: nofail keeps the node booting without it. Longhorn should then
+    # mark the disk not ready (its longhorn-disk.cfg is missing) rather than fill the root disk — not
+    # tested here; check `kubectl -n longhorn-system get nodes.longhorn.io` after a boot without the card.
+    - name: Longhorn data directory
+      ansible.builtin.file:
+        path: /mnt/longhorn-data
+        state: directory
+        mode: "0755"
+      when: not (k3s_is_server | bool)
+
+    - name: Mount the Longhorn card
+      ansible.posix.mount:
+        path: /mnt/longhorn-data
+        src: "LABEL={{ longhorn_data_label }}"
+        fstype: ext4
+        opts: defaults,nofail,x-systemd.device-timeout=10s
+        state: mounted
+      when: longhorn_data_label is defined
+
     - name: Agent config
       ansible.builtin.template:
         src: templates/k3s-config.yaml.j2
