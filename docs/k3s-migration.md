@@ -28,7 +28,8 @@ Nothing in Git describes these today, so they are restored by hand or added to G
 | cloudflared (2 replicas, token Secret) | manual Deployment | GitOps `apps/dev/systems/cloudflared` |
 | Redis (Bitnami 20.13.4, `redis-secret`) | manual Helm | GitOps `apps/dev/systems/redis` |
 | Teleport 18.11.9 | manual Helm | GitOps `apps/dev/systems/teleport` (fresh) |
-| local-path, CoreDNS, metrics-server | Kubespray | built into k3s |
+| CoreDNS, metrics-server | Kubespray | built into k3s |
+| local-path | Kubespray | **disabled in k3s** (`disable: local-path`, 2026-12-04); a provisioner must come from elsewhere before Postgres, Grafana and Headlamp PVCs bind |
 | 17 Secrets (tokens, keys, the Roles Anywhere CA) | `kubectl create` | `scripts/export-secrets.sh`, restored by hand |
 | Postgres data (`devops_agent`, `sample_app`) | local-path PV on worker2 | `pg_dump` / `pg_restore` |
 
@@ -68,7 +69,7 @@ ansible-playbook -i ../inventory/homelab/k3s.ini ../inventory/homelab/k3s.yml -b
 ```
 The kubeconfig is `../inventory/homelab/artifacts/k3s.yaml` (server `https://10.10.10.2:6443`).
 Copy it to worker2-raspi as `~/.kube/config` (`scp ... worker2-raspi:.kube/config`, mode 600) so
-the agent side can verify. Check: three nodes Ready, `kubectl get sc` shows `local-path (default)`.
+the agent side can verify. Check: three nodes Ready; `kubectl get sc` is empty (k3s' local-path is disabled).
 
 ### 5. Secrets, then Flux
 1. Namespaces: `for n in cert-manager cloudflared devops-tools headlamp monitoring oauth2-proxy redis sample-apps; do kubectl create namespace $n; done`

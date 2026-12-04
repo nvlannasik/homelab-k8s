@@ -5,12 +5,13 @@ tls-san:
   - {{ k3s_server_ip }}
   - {{ inventory_hostname }}
 # The server runs no workloads: 1.8 GB of RAM and an SD card (docs/k3s-migration.md, decision 2).
-# k3s' own add-ons (CoreDNS, local-path, metrics-server) tolerate this taint.
+# k3s' own add-ons (CoreDNS, metrics-server) tolerate this taint.
 node-taint:
   - node-role.kubernetes.io/control-plane:NoSchedule
 disable:
   - traefik     # ingress-nginx comes from GitOps: same class name, same LoadBalancer IP
   - servicelb   # MetalLB announces 10.10.10.200, from GitOps
+  - local-path  # owner's choice 2026-12-04: no StorageClass from k3s; PVCs naming local-path wait for one
 {% else %}
 server: https://{{ k3s_server_ip }}:6443
 token: {{ k3s_token }}
