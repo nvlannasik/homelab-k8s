@@ -139,6 +139,65 @@
         state: mounted
       when: longhorn_data_label is defined
 
+    # The same card also holds containerd's images (2026-12-05): on worker1's 14 GiB root SD card the
+    # first GitOps install filled the disk and saturated its IO (pulls took 20 min, CreateContainer
+    # timed out). A bind mount over k3s' own path, so k3s needs no data-dir change.
+    - name: Is containerd's directory already on the card
+      ansible.builtin.command: mountpoint -q /var/lib/rancher/k3s/agent/containerd
+      register: k3s_containerd_on_card
+      changed_when: false
+      failed_when: false
+      when: longhorn_data_label is defined
+
+    - name: Move containerd onto the card
+      when: longhorn_data_label is defined and k3s_containerd_on_card.rc != 0
+      block:
+        # Stops the agent AND every container and unmounts their rootfs; a plain service stop leaves
+        # the shims running on the old directory.
+        - name: Stop k3s and all containers
+          ansible.builtin.command: /usr/local/bin/k3s-killall.sh
+          when: k3s_binary.stat.exists
+
+        # Images are pulled again onto the card; the copy on the root disk is dropped to free it.
+        - name: Drop containerd's root-disk copy
+          ansible.builtin.file:
+            path: /var/lib/rancher/k3s/agent/containerd
+            state: absent
+
+        - name: Directories for the bind mount
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0700"
+          loop:
+            - /mnt/longhorn-data/k3s-containerd
+            - /var/lib/rancher/k3s/agent/containerd
+
+        - name: Bind containerd's directory to the card
+          ansible.posix.mount:
+            path: /var/lib/rancher/k3s/agent/containerd
+            src: /mnt/longhorn-data/k3s-containerd
+            fstype: none
+            opts: bind,nofail,x-systemd.requires-mounts-for=/mnt/longhorn-data
+            state: mounted
+
+    # Without the card the agent must not start: it would pull every image onto the root disk again.
+    - name: k3s-agent needs the card
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ k3s_unit }}.service.d/card.conf"
+        content: |
+          [Unit]
+          RequiresMountsFor=/var/lib/rancher/k3s/agent/containerd
+        mode: "0644"
+      when: longhorn_data_label is defined
+
+    - name: Start k3s-agent again
+      ansible.builtin.systemd:
+        name: "{{ k3s_unit }}"
+        state: started
+        daemon_reload: true
+      when: longhorn_data_label is defined and k3s_binary.stat.exists
+
     - name: Agent config
       ansible.builtin.template:
         src: templates/k3s-config.yaml.j2
