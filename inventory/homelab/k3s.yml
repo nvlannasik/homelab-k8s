@@ -32,11 +32,20 @@
         that: not k3s_kubeadm_left.stat.exists
         fail_msg: "{{ inventory_hostname }} still has /etc/kubernetes/kubelet.conf; reset it first (docs/k3s-migration.md, step 3)"
 
-    - name: Config directory
+    # On a first install the installer starts the unit itself; restarting before it exists fails.
+    - name: Look for an installed k3s
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_binary
+
+    - name: Config and drop-in directories
       ansible.builtin.file:
-        path: /etc/rancher/k3s
+        path: "{{ item }}"
         state: directory
         mode: "0755"
+      loop:
+        - /etc/rancher/k3s
+        - "/etc/systemd/system/{{ k3s_unit }}.service.d"
 
     # Go's post-quantum TLS ClientHello is dropped on some paths to Akamai edges, so image pulls from
     # registry.k8s.io time out while curl works (README 6.8). k3s runs containerd as its child, so the
@@ -125,3 +134,4 @@
         name: "{{ k3s_unit }}"
         state: restarted
         daemon_reload: true
+      when: k3s_binary.stat.exists
