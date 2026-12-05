@@ -25,6 +25,7 @@ SECRETS=(
   monitoring/alertmanager-secrets
   monitoring/monitoring-grafana         # chart-made admin password, adopted by Helm on restore
   oauth2-proxy/oauth2-proxy-secrets
+  oauth2-proxy/oauth2-proxy-allowed-emails  # who may log in (emails.txt); was a ConfigMap, lost 2026-12-04
   postgresql/pg-devops-agent            # CloudNativePG role passwords (2026-12-05): same values as
   postgresql/pg-sample-app              #   devops-agent-secret / orders-api-secret DB_PASSWORD
   valkey/valkey-users                   # Valkey's default user (2026-12-05: replaced redis/redis-secret)
